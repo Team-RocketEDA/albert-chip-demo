@@ -10,9 +10,20 @@ No weights here (RoPE sin/cos are constant tables).
 
 Top ports: `q_in: in: Sx576 int8`; `k_in/v_in: in: Sx192 int8`;
 `qkv_valid: in: 1b`; `s_cfg: in: 7b` (S bound config);
-`y_out: out: Sx576 int8`; `y_valid: out: 1b`. Causal forced high this
+`qkv_ready: out: 1b` (high only in IDLE); `y_out: out: Sx576 int8`;
+`y_valid: out: 1b`. Causal forced high this
 package (`causal(1'b1)`); one tile-row per tick, non-pipelined
 across layer-blocks.
+
+Weight-source rule (RoPE sin/cos, 2048x16b Q4.12): sim reads
+`weights/bake/rope_cos.hex` / `rope_sin.hex` via `$readmemh`; synth
+(`__librelane__`) binds metaprogrammed literals
+(`src/generated/rope_cos_lit.v` / `rope_sin_lit.v`, shared flat-bus,
+ONE instance, read sites take constant slices). Same bits both paths;
+no memory, no `$readmemh` in synth. No runtime index: all 2048 sites
+are static generate slices (`(gp*32+gt)` is compile-time constant).
+Switch to an indexed wordline ROM only if RoPE is ever serialized over
+cycles (address = `pos*32+pair`).
 
 ## Inner blocks
 

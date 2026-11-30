@@ -18,19 +18,30 @@
 #include <vector>
 
 #include "Vtb_top.h"
-#include "Vtb_top___024root.h"
 #include "verilated.h"
+#if VM_TRACE_FST
 #include "verilated_fst_c.h"
+#endif
 
-static vluint64_t sim_time = 0;
 static Vtb_top *top;
+#if VM_TRACE_FST
+static vluint64_t sim_time = 0;
 static VerilatedFstC *tfp = nullptr;
+#endif
 static int errs = 0;
 static const int S = 64, H = 576, N = S * H;
 
 static void tick() {
-  top->clk = 0; top->eval(); if (tfp) tfp->dump(sim_time++);
-  top->clk = 1; top->eval(); if (tfp) tfp->dump(sim_time++);
+  top->clk = 0;
+  top->eval();
+#if VM_TRACE_FST
+  if (tfp) tfp->dump(sim_time++);
+#endif
+  top->clk = 1;
+  top->eval();
+#if VM_TRACE_FST
+  if (tfp) tfp->dump(sim_time++);
+#endif
 }
 
 static std::vector<long> load_hex(const char *path, size_t want) {
@@ -51,15 +62,14 @@ static std::vector<long> load_hex(const char *path, size_t want) {
 int main(int argc, char **argv) {
   Verilated::commandArgs(argc, argv);
   top = new Vtb_top;
-  bool tracing = !std::getenv("NOTRACE");
-  if (tracing) {
+#if VM_TRACE_FST
+  if (!std::getenv("NOTRACE")) {
     Verilated::traceEverOn(true);
     tfp = new VerilatedFstC;
     top->trace(tfp, 99);
     tfp->open("src/sim_verilator/waves_top.fst");
-  } else {
-    printf("[top] tracing off (NOTRACE=1)\n");
   }
+#endif
   std::vector<long> ids8 = load_hex("weights/bake/tv_embed_ids.hex", 8);
   // PROMPT_IDS="12 345 67": custom prompt ids (cycled to 64 rows) for the
   // talking-bot test. Unset = baked default path, bit-for-bit as qualified.
@@ -161,6 +171,8 @@ int main(int argc, char **argv) {
 
   if (errs == 0) printf("TOP_VLT PASS (ids->pred etched stack + oracle)\n");
   else printf("TOP_VLT FAIL (%d errs)\n", errs);
+#if VM_TRACE_FST
   if (tfp) tfp->close();
+#endif
   return errs == 0 ? 0 : 1;
 }

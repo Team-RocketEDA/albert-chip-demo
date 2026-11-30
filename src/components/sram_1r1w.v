@@ -16,7 +16,14 @@ module sram_1r1w #(
   parameter W = 8,
   parameter N = 1024,
   parameter INIT_FILE = ""
+`ifdef RTL_RUNTIME_LAYER
+  , parameter RUNTIME_FILE = ""
+`endif
 )(
+`ifdef RTL_RUNTIME_LAYER
+  input wire load_weights,
+  input wire [4:0] weight_layer,
+`endif
   input  wire         clk,
   input  wire [$clog2(N)-1:0] ra,
   input  wire [$clog2(N)-1:0] wa,
@@ -34,6 +41,14 @@ module sram_1r1w #(
   reg [W-1:0] rdata_q;
   integer i;
 
+  `ifdef RTL_RUNTIME_LAYER
+  if (RUNTIME_FILE != "") begin : g_runtime_load
+    always @(posedge clk)
+      if (load_weights)
+        $readmemh($sformatf("weights/bake/layer%0d_%s", weight_layer, RUNTIME_FILE), mem);
+  end
+  else
+`endif
   initial begin
     for (i = 0; i < N; i = i + 1) mem[i] = {W{1'b0}};
     if (INIT_FILE != "") $readmemh(INIT_FILE, mem);

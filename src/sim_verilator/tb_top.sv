@@ -25,7 +25,7 @@ module tb_top (
   output wire            tap_layer_done,
   output wire [64*576*8-1:0] tap_x30
 );
-  mobilellm_top #(.S(64), .H(576), .V(32000)) u_dut (
+  mobilellm_top #(.S(64), .H(576), .V(32000), .UNROLL_STACK(1)) u_dut (
     .clk(clk), .rst_n(rst_n), .start(start),
     .ids_in(ids_in), .ids_valid(ids_valid),
     .pred_out(pred_out), .done(done)
@@ -33,7 +33,7 @@ module tb_top (
   assign tap_ids_ready  = u_dut.u_embed.ids_ready;
   assign tap_x0_valid   = u_dut.u_embed.x0_valid;
   assign tap_x0         = u_dut.u_embed.x0_out;
-  assign tap_layer_done = u_dut.u_stack.y_valid;
+  assign tap_layer_done = u_dut.g_stack.u_stack.y_valid;
   // Head input frame (post-final-norm), not the raw stack output: the
   // oracle recomputes argmax over exactly what the head consumed.
   assign tap_x30        = u_dut.u_normf.yq_out;

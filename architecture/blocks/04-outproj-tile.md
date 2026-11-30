@@ -13,6 +13,9 @@ it). Tiles are time-mux passes of one MAC tile in the proxy.
    `z_row_out: out: 576 int8`. 2 banks x 64 x 576B = 72KB double buffer.
 2. w_sram_bank (`sram_1r1w`, STATIONARY). W slice `[576x256]` int8 per tile
    (144KB); host-loaded once, no write port during inference.
+   Weight-source rule: synth binds the boxed wide bank (`USE_SRAM_W=1`);
+   the `$readmemh` pinned image is a sim-only fallback (`USE_SRAM_W=0`,
+   ifdef'd out of synth).
 3. mac_array (`mac_array #(8,32)`). `z_row` x W-slice rows -> 256x s32 psums;
    chunk loop over K=576 (2x256 + 64-tail).
 4. accum_regfile (`regfile_dp`). 256x s32 per tile slice.

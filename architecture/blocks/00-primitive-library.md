@@ -129,6 +129,15 @@ what the stitching actually needs. Selection = `if`/`else` or `case` (no mux cel
 arithmetic = plain operators. Leaf modules are documentation of intent —
 the implementation is one-line expressions Yosys infers.
 
+Indexing rule (wordline decision): a table needs an address decoder
+only when a runtime address is shared over time. Static generate index
+(unrolled sites, compile-time constant per site) -> flat wires, each
+site hardwires its slice, no decoder. Runtime address reused across
+cycles (one port, many rows over time) -> wordline ROM: addr decoder
+fans out one-hot wordlines, each wordline gates its row onto shared
+bitlines through an AND-OR tree (standard-cell flash). Small static
+tables stay flat; large or time-shared tables are indexed and banked.
+
 | Module | Ports | Equation / behavior |
 |---|---|---|
 | `fifo_sync #(W,D)` | `wdata[W],wr,rd,clk,rst -> rdata[W],full,empty` | sync FIFO, DEPTH D, valid/ready |
@@ -139,7 +148,7 @@ the implementation is one-line expressions Yosys infers.
 | `+` / `-` / `*` (no modules) | `a,b -> y (+flags)` | add / subtract / multiply, inferred |
 | `div_unit #(W)` | `numer,denom,start -> quot,done` | restoring/NR divider (softmax recip, norm mean/var) |
 | `mac_unit #(W)` | `a,b,acc_in -> acc_out` | `acc += a*b`, 1 MAC/cycle (folded) |
-| `mac_array #(W,P)` | `avec[P],bvec[P],acc_in -> acc_out` | P-wide parallel MACs (cycles/P) |
+| `mac_array #(W,P)` | `avec[P],bvec[P],acc_in -> acc_out` | P-wide parallel MACs (cycles/P). Hardened macro views (LEF/LIB/GDS, 480x480 @40ns) live in `src/synth/mac_array/views/`; consumers box it with `-DMAC_BOX=1` (their config `DEFINES`) + `EXTRA_*` views — no unconditional guard here since it is also a standalone top. Only the `ffn_tile` pilot attaches so far |
 | `dotK #(W,K)` | `avec,bvec -> y` | K-fold MAC loop reuse (DOT128 = K=128) |
 | `dff #(W)` / `dff_en` / `dff_sr` | `d,clk(,en/rst) -> q` | pipeline regs; toggle chain = div-2N clock divider |
 | ALU slice (no module) | `a,b,op -> y,flags` | FSM-adjacent ops, inferred |

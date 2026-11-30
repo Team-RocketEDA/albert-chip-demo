@@ -9,8 +9,13 @@
 #                               ONE AT A TIME (default: all, small blocks
 #                               first — OOM-safe). TAG defaults to v1_2d;
 #                               outputs land in src/synth/<block>/out/<TAG>/.
-#                               Resumable: tiles with a .gds under out/<TAG>/
-#                               are skipped. `clean [block|all]` wipes
+#                               Checkpointed: run_tile.py skips tiles whose
+#                               out/<TAG>/ inputs match input.hash; changed
+#                               inputs rebuild. No timeouts: a stall watchdog
+#                               warns loudly instead (STALL_WARN_S, default
+#                               1800s) and auto-kills on proven stuckness
+#                               (STALL_KILL_S, default 7200s, 0 disables);
+#                               Ctrl+C kills the tree. `clean [block|all]` wipes
 #                               out/<TAG>/ for the selection first (clean slate).
 #     --chunk=N shards each layer's inproj along output rows into C slices
 #       (C = largest divisor of 192 at/below N; --chunk=0/1 = monolithic).
@@ -103,10 +108,7 @@ tile_gds() { # $1=block $2=tag -> print finished .gds path (if any) under out/<t
   find "src/synth/$1/out/$2" -name '*.gds' -print -quit 2>/dev/null
 }
 
-run_one_tile() { # $1=block $2=tag — skip when already done (resume); else run
-  local gds
-  gds="$(tile_gds "$1" "$2")"
-  if [ -n "$gds" ]; then echo "=== GDS $1 [$2] DONE — skip ($gds) ==="; return 0; fi
+run_one_tile() { # $1=block $2=tag — run_tile.py owns the checkpoint
   echo "=== GDS $1 [$2] (log src/synth/$1/out/$2/) ==="
   "$RE_PY" src/synth/run_tile.py "$1" "$2" || { echo "GDS FAILED at $1 — fix before continuing"; return 1; }
 }
@@ -141,16 +143,18 @@ cmd_gds() {
     tile_clean "$sel" "$tag" || return 1
   fi
   if [ "$C" -gt 1 ]; then cmd_gds_chunked "$C" "$sel" "$tag" "$clean_mode"; return $?; fi
-  local seq="mac_array lm_head embed_top outproj_tile rmsnorm_stage attention_core ffn_tile"
-  if [ "$sel" != all ]; then seq="$sel"; fi
+  # Step zero: static gate blocks the sequence before anything burns.
+  bash src/scripts/check_synth_nomem.sh || return 1
+  # Bottom-up DAG: the curated seed order expands through each tile's
+  # REQUIRES so producers always run first (ffn_tile pulls mac_array in
+  # even when named alone). Independent tiles keep seed order.
+  local seed="mac_array ffn_tile lm_head embed_top outproj_tile rmsnorm_stage attention_core"
+  if [ "$sel" != all ]; then seed="$sel"; else seed="$seed $(for i in $(seq 0 29); do echo -n "layer${i}_etched "; done)"; fi
+  local seq
+  seq="$("$RE_PY" src/synth/depgraph.py $seed)" || return 1
   for b in $seq; do
     run_one_tile "$b" "$tag" || return 1
   done
-  if [ "$sel" = all ]; then
-    for i in $(seq 0 29); do
-      run_one_tile "layer${i}_etched" "$tag" || return 1
-    done
-  fi
   echo "GDS: ALL SELECTED DONE — outputs in src/synth/<block>/out/$tag/ + tiles/ assembly next"
 }
 
@@ -181,7 +185,7 @@ cmd_gds_chunked() {
       for d in src/synth/*/out/"$tag"; do [ -d "$d" ] && rm -rf "$d"; done
       echo "cleaned all src/synth/*/out/$tag/ (clean slate)"
     fi
-    for b in mac_array lm_head embed_top outproj_tile rmsnorm_stage attention_core ffn_tile; do
+    for b in mac_array ffn_tile lm_head embed_top outproj_tile rmsnorm_stage attention_core; do
       run_one_tile "$b" "$tag" || return 1
     done
   fi

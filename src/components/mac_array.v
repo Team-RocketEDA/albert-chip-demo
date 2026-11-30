@@ -1,10 +1,21 @@
 // mac_array — §00-E leaf. P-wide parallel MACs: 1 MAC/cycle/PE.
+// TODO: optimize the hell out of this
 // acc_out = acc_in + sum(a[i]*b[i]), signed, exact mod-2^32 wrap.
 // Lanes fold the K dimension P ways (cycles/P per dot); cross-cycle and
 // cross-chunk accumulation folds through acc_in from the caller regfile.
 // Registered output: async reset (rst_n) or sync clr -> 0; else if ce ->
 // acc_in + lane-sum; else hold. Internal sum carries 64-bit headroom so
 // lane reduction cannot overflow before the mod-2^32 truncation.
+// Pure compute: no weights inside; weight rows arrive on avec/bvec.
+// Leaf-top rule: no UNCONDITIONAL (* blackbox *) guard here — this module
+// is also a standalone top (its own hardening run). Consumers box it by
+// defining MAC_BOX (their tile config "DEFINES"), which the flow passes
+// as -DMAC_BOX=1; the standalone run never defines it, so it stays logic.
+`ifdef __librelane__
+`ifdef MAC_BOX
+(* blackbox *)
+`endif
+`endif
 module mac_array #(
   parameter W = 8,
   parameter P = 32

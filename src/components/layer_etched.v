@@ -53,6 +53,8 @@ module layer_etched #(
   parameter WK_WIDE_FILE = "weights/bake/layer0_k_proj_w32.hex",
   parameter WV_WIDE_FILE = "weights/bake/layer0_v_proj_w32.hex",
   parameter WO_WIDE_FILE = "weights/bake/layer0_o_proj_w32.hex",
+  parameter WG_WIDE_FILE = "",
+  parameter WU_WIDE_FILE = "",
   parameter GN1_FILE = "weights/bake/layer0_input_layernorm_q88.hex",
   parameter GN2_FILE = "weights/bake/layer0_post_attention_layernorm_q88.hex",
   // Static-quant scale points (calibrate.py emits per-layer values).
@@ -80,6 +82,25 @@ module layer_etched #(
   parameter [15:0] RS_MUL = 16'd256,
   parameter [4:0]  RS_SH  = 5'd8
 )(
+`ifdef RTL_RUNTIME_LAYER
+  input wire load_weights,
+  input wire [4:0] weight_layer,
+  input wire [15:0] SC_QKV_mul,
+  input wire [4:0] SC_QKV_shift,
+  input wire [15:0] SC_O_mul,
+  input wire [4:0] SC_O_shift,
+  input wire [15:0] G_mul,
+  input wire [4:0] G_shift,
+  input wire [15:0] U_mul,
+  input wire [4:0] U_shift,
+  input wire [15:0] P_mul,
+  input wire [4:0] P_shift,
+  input wire [15:0] RQ_mul,
+  input wire [4:0] RQ_shift,
+  input wire [15:0] RS_mul,
+  input wire [4:0] RS_shift,
+  input wire [4:0] norm_shift,
+`endif
   input  wire              clk,
   input  wire              rst_n,
   input  wire [S*H*8-1:0]  x_in,
@@ -99,6 +120,9 @@ module layer_etched #(
   // ate the previous layer's ln2 yq_valid).
   wire [S*H*8-1:0] xr;
   rescale #(.MUL(RS_MUL), .SH(RS_SH), .N(S*H)) u_rs (
+`ifdef RTL_RUNTIME_LAYER
+    .runtime_mul(RS_mul), .runtime_shift(RS_shift),
+`endif
     .x(x_in), .y(xr)
   );
   reg x_valid_d;
@@ -106,6 +130,10 @@ module layer_etched #(
   wire [S*H*8-1:0] n0_out;
   wire             n0_valid;
   rmsnorm_stage #(.S(S), .H(H), .GN_FILE(GN1_FILE), .YQ_SHIFT(YQ_SHIFT)) u_ln0 (
+`ifdef RTL_RUNTIME_LAYER
+    .load_weights(load_weights), .weight_layer(weight_layer),
+    .runtime_shift(norm_shift),
+`endif
     .clk(clk), .rst_n(rst_n), .x_in(xr),
     .resid_in({S*H*8{1'b0}}), .in_valid(ln0_start),
     .in_ready(), .y_out(), .y_valid(),
@@ -130,9 +158,19 @@ module layer_etched #(
     .WV_WIDE_FILE(WV_WIDE_FILE),
     .QKV_SH(SC_QKVSH)
   ) u_p0 (
+`ifdef RTL_RUNTIME_LAYER
+    .load_weights(load_weights), .weight_layer(weight_layer),
+    .runtime_shift(SC_QKV_shift),
+`endif
     .clk(clk), .rst_n(rst_n), .tok_in(n0_out),
     .tok_valid(p0_start),
-    .cfg_scale(SC_QKVM), .cfg_zero(16'd0),
+`ifdef RTL_RUNTIME_LAYER
+    .cfg_scale(SC_QKV_mul),
+`endif
+`ifndef RTL_RUNTIME_LAYER
+    .cfg_scale(SC_QKVM),
+`endif
+    .cfg_zero(16'd0),
     .tok_ready(), .y_out(p0_y), .y_valid(p_valid)
   );
 
@@ -164,20 +202,50 @@ module layer_etched #(
   wire               va, vb, vc;
   outproj_tile #(.S(S), .H(H), .C(256), .O_OFF(0), .WO_FILE(WO_FILE),
     .WO_WIDE_FILE(WO_WIDE_FILE), .O_SH(SC_OSH)) u_p1a (
+`ifdef RTL_RUNTIME_LAYER
+    .load_weights(load_weights), .weight_layer(weight_layer),
+    .runtime_shift(SC_O_shift),
+`endif
     .clk(clk), .rst_n(rst_n), .z_in(attn_y), .z_valid(attn_valid),
-    .cfg_scale(SC_OM), .cfg_zero(16'd0),
+`ifdef RTL_RUNTIME_LAYER
+    .cfg_scale(SC_O_mul),
+`endif
+`ifndef RTL_RUNTIME_LAYER
+    .cfg_scale(SC_OM),
+`endif
+    .cfg_zero(16'd0),
     .z_ready(), .slice_out(o_a), .slice_valid(va)
   );
   outproj_tile #(.S(S), .H(H), .C(256), .O_OFF(256), .WO_FILE(WO_FILE),
     .WO_WIDE_FILE(WO_WIDE_FILE), .O_SH(SC_OSH)) u_p1b (
+`ifdef RTL_RUNTIME_LAYER
+    .load_weights(load_weights), .weight_layer(weight_layer),
+    .runtime_shift(SC_O_shift),
+`endif
     .clk(clk), .rst_n(rst_n), .z_in(attn_y), .z_valid(attn_valid),
-    .cfg_scale(SC_OM), .cfg_zero(16'd0),
+`ifdef RTL_RUNTIME_LAYER
+    .cfg_scale(SC_O_mul),
+`endif
+`ifndef RTL_RUNTIME_LAYER
+    .cfg_scale(SC_OM),
+`endif
+    .cfg_zero(16'd0),
     .z_ready(), .slice_out(o_b), .slice_valid(vb)
   );
   outproj_tile #(.S(S), .H(H), .C(64), .O_OFF(512), .WO_FILE(WO_FILE),
     .WO_WIDE_FILE(WO_WIDE_FILE), .O_SH(SC_OSH)) u_p1c (
+`ifdef RTL_RUNTIME_LAYER
+    .load_weights(load_weights), .weight_layer(weight_layer),
+    .runtime_shift(SC_O_shift),
+`endif
     .clk(clk), .rst_n(rst_n), .z_in(attn_y), .z_valid(attn_valid),
-    .cfg_scale(SC_OM), .cfg_zero(16'd0),
+`ifdef RTL_RUNTIME_LAYER
+    .cfg_scale(SC_O_mul),
+`endif
+`ifndef RTL_RUNTIME_LAYER
+    .cfg_scale(SC_OM),
+`endif
+    .cfg_zero(16'd0),
     .z_ready(), .slice_out(o_c), .slice_valid(vc)
   );
   wire [S*H*8-1:0] o_full;
@@ -202,7 +270,15 @@ module layer_etched #(
   reg o_valid_d;
   wire o_start = o_valid & ~o_valid_d;
   // Post-attention norm: f = RMSNorm(r1, post_attn_ln).
-  rmsnorm_stage #(.S(S), .H(H), .GN_FILE(GN2_FILE), .YQ_SHIFT(YQ_SHIFT)) u_ln1 (
+  rmsnorm_stage #(.S(S), .H(H), .GN_FILE(GN2_FILE), .YQ_SHIFT(YQ_SHIFT)
+`ifdef RTL_RUNTIME_LAYER
+    , .RUNTIME_NORM("post_attention_layernorm")
+`endif
+) u_ln1 (
+`ifdef RTL_RUNTIME_LAYER
+    .load_weights(load_weights), .weight_layer(weight_layer),
+    .runtime_shift(norm_shift),
+`endif
     .clk(clk), .rst_n(rst_n), .x_in(o_res1),
     .resid_in({S*H*8{1'b0}}), .in_valid(o_start),
     .in_ready(), .y_out(), .y_valid(),
@@ -241,8 +317,16 @@ module layer_etched #(
   end
   ffn_tile #(.S(S), .H(H), .FF(FF),
     .WG_FILE(WG_FILE), .WU_FILE(WU_FILE), .WD_FILE(WD_FILE),
+    .WG_WIDE_FILE(WG_WIDE_FILE), .WU_WIDE_FILE(WU_WIDE_FILE),
     .G_MUL(G_MUL), .G_SH(G_SH), .U_MUL(U_MUL), .U_SH(U_SH),
     .P_MUL(P_MUL), .P_SH(P_SH), .RQ_MUL(RQ_MUL), .RQ_SH(RQ_SH)) u_ffn (
+`ifdef RTL_RUNTIME_LAYER
+    .load_weights(load_weights), .weight_layer(weight_layer),
+    .G_mul(G_mul), .G_shift(G_shift),
+    .U_mul(U_mul), .U_shift(U_shift),
+    .P_mul(P_mul), .P_shift(P_shift),
+    .RQ_mul(RQ_mul), .RQ_shift(RQ_shift),
+`endif
     .clk(clk), .rst_n(rst_n), .x_in(ffn_in),
     .x_valid(ffn_inv),
     .start(ffn_start), .x_ready(),

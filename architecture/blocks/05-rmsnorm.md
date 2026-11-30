@@ -29,7 +29,9 @@ loaded once, never moves.
    ROUND_MUX).
 5. AFFINE (OPERATION: MAC, gamma only). `y = gamma*xh`. Inner: AFF_MUL +
    G param regfile (576x16b) + COL_CNT (counter + comparator + MUX
-   addr-inc).
+   addr-inc). Weight-source rule: sim `$readmemh` into `gmem`;
+   synth (`__librelane__`) binds `rmsnorm_gamma_lit` literals. Same
+   bits both paths.
 6. RMS_CTRL + TBUF. STATE_REG (IDLE/ADD_SQR/NORM_AFFINE) + row/col
    comparators + bank/FIFO MUXes. Frame store: TBUF SRAM double buffer,
    2 banks x S*D x16b = 144KB @S=64/D=576 (72KB/frame); TBUF kept because

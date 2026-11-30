@@ -10,14 +10,24 @@ module rescale #(
   parameter [4:0]  SH  = 5'd8,
   parameter N = 576 // lane count (S*H at the instantiating layer)
 )(
+`ifdef RTL_RUNTIME_LAYER
+  input wire [15:0] runtime_mul,
+  input wire [4:0] runtime_shift,
+`endif
   input  wire [N*8-1:0] x, // s8 lanes in the upstream scale domain
   output wire [N*8-1:0] y  // s8 lanes in the local resid domain
 );
   genvar i;
   generate
     for (i = 0; i < N; i = i + 1) begin : g_rs
+`ifdef RTL_RUNTIME_LAYER
+      wire signed [23:0] prod = $signed(x[i*8 +: 8]) * $signed(runtime_mul);
+      wire signed [23:0] shr = prod >>> runtime_shift;
+`endif
+`ifndef RTL_RUNTIME_LAYER
       wire signed [23:0] prod = $signed(x[i*8 +: 8]) * $signed(MUL);
       wire signed [23:0] shr = prod >>> SH;
+`endif
       assign y[i*8 +: 8] = (shr > 24'sd127) ? 8'sd127 :
                            (shr < -24'sd128) ? 8'sd128 : shr[7:0];
     end

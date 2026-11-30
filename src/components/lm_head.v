@@ -26,8 +26,8 @@
 // companion), u_lmmac (32-lane
 // companion for the Verilator full-vocab path), u_predfifo (buffers pred
 // ids to the SW GenEval sink), u_ctrl (status sequencer; done is driven by
-// the inferred FSM, not layer_done), u_wrom (16-row weight ROM; synth
-// blackbox, via-ROM etch later).
+// the inferred FSM, not layer_done), u_wrom (16-row weights: $readmemh ROM
+// in sim, metaprogrammed literals in synth).
 // Weight-path override: VERILOG_DEFINES (LibreLane) or -D (hand flow)
 // injects an absolute path; default stays repo-root-relative for sim.
 `ifndef LM_WLM_PATH
@@ -134,11 +134,16 @@ module lm_head #(
   );
   // WLM stationary bank REMOVED (verify-then-delete closed): 150 Mbit of
   // zeros, read address hard-tied to 0, rdata unconsumed (Verilator
-  // UNUSEDSIGNAL-confirmed). The 16-row subset ROM below is the live
-  // weight path (blackboxed in synth; full-vocab etch is via-ROM).
+  // UNUSEDSIGNAL-confirmed). Weight source splits by flow: sim uses the
+  // $readmemh ROM below; synth (__librelane__) uses metaprogrammed literals
+  // (src/generated/lm_wrom_lit.v) — wires, never a memory, nothing to box.
+`ifdef __librelane__
+  lm_wrom_lit #(.H(H), .VROWS(VROWS)) u_wrom (.addr(row), .dout(wrow_flat));
+`else
   lm_wrom #(.H(H), .VROWS(VROWS), .WLM_FILE(WLM_FILE)) u_wrom (
     .addr(row), .dout(wrow_flat)
   );
+`endif
   // LM_MAC 32-lane companion for the Verilator full-vocab time-mux path
   // (576/32 = 18 passes per class row, 32000 rows sequenced by the head
   // FSM). Idle in the iverilog subset run; subset dots above are inferred.

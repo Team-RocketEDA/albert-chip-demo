@@ -72,6 +72,11 @@ module inproj_tile #(
   // per-layer (SC_QKVM, SC_QKVSH); default 8 keeps stitch behavior).
   parameter [4:0] QKV_SH = 5'd8
 )(
+`ifdef RTL_RUNTIME_LAYER
+  input wire load_weights,
+  input wire [4:0] weight_layer,
+  input wire [4:0] runtime_shift,
+`endif
   input  wire                clk,
   input  wire                rst_n,
   input  wire [S*H*8-1:0]    tok_in,
@@ -108,6 +113,9 @@ module inproj_tile #(
   reg [7:0] wq_img [0:Q_N*H-1];
   reg [7:0] wk_img [0:K_N*H-1];
   reg [7:0] wv_img [0:V_N*H-1];
+  // Sim-only fallback image: synth (__librelane__) uses the boxed wide
+  // banks above, so $readmemh must never reach synthesis (static gate).
+`ifndef __librelane__
   initial begin
     if (!USE_SRAM_W) begin
       $readmemh(WQ_FILE, wq_img);
@@ -115,6 +123,7 @@ module inproj_tile #(
       $readmemh(WV_FILE, wv_img);
     end
   end
+`endif
 
   // Wide-bank geometry (banks instantiate after the j/f regs below —
   // iverilog needs declaration before use).
@@ -191,6 +200,9 @@ module inproj_tile #(
   /* verilator lint_on WIDTHTRUNC */
   // No bias: psum flows direct into requant; saturation lives here only.
   requant #(.W(8), .SHIFT(QKV_SH)) u_requant (
+`ifdef RTL_RUNTIME_LAYER
+    .runtime_shift(runtime_shift),
+`endif
     .clk(clk), .rst_n(rst_n), .acc_wide(acc_rda),
     .scale(cfg_scale), .zero(cfg_zero),
     .act_int(req_byte), .valid(req_valid_unused)
@@ -220,15 +232,36 @@ module inproj_tile #(
   wire [$clog2(KW)-1:0] wra_k = (j_q - Q_N) * NF + f_q;
   wire [$clog2(KW)-1:0] wra_v = (j_q - Q_N - K_N) * NF + f_q;
   wire [255:0] wrow_q, wrow_k, wrow_v;
-  sram_1r1w #(.W(256), .N(QW), .INIT_FILE(WQ_WIDE_FILE)) u_wqbank (
+  sram_1r1w #(.W(256), .N(QW), .INIT_FILE(WQ_WIDE_FILE)
+`ifdef RTL_RUNTIME_LAYER
+    , .RUNTIME_FILE("q_proj_w32.hex")
+`endif
+) u_wqbank (
+`ifdef RTL_RUNTIME_LAYER
+    .load_weights(load_weights), .weight_layer(weight_layer),
+`endif
     .clk(clk), .ra(wra_q), .wa({$clog2(QW){1'b0}}), .wdata(256'b0),
     .we(1'b0), .rdata(wrow_q)
   );
-  sram_1r1w #(.W(256), .N(KW), .INIT_FILE(WK_WIDE_FILE)) u_wkbank (
+  sram_1r1w #(.W(256), .N(KW), .INIT_FILE(WK_WIDE_FILE)
+`ifdef RTL_RUNTIME_LAYER
+    , .RUNTIME_FILE("k_proj_w32.hex")
+`endif
+) u_wkbank (
+`ifdef RTL_RUNTIME_LAYER
+    .load_weights(load_weights), .weight_layer(weight_layer),
+`endif
     .clk(clk), .ra(wra_k), .wa({$clog2(KW){1'b0}}), .wdata(256'b0),
     .we(1'b0), .rdata(wrow_k)
   );
-  sram_1r1w #(.W(256), .N(KW), .INIT_FILE(WV_WIDE_FILE)) u_wvbank (
+  sram_1r1w #(.W(256), .N(KW), .INIT_FILE(WV_WIDE_FILE)
+`ifdef RTL_RUNTIME_LAYER
+    , .RUNTIME_FILE("v_proj_w32.hex")
+`endif
+) u_wvbank (
+`ifdef RTL_RUNTIME_LAYER
+    .load_weights(load_weights), .weight_layer(weight_layer),
+`endif
     .clk(clk), .ra(wra_v), .wa({$clog2(KW){1'b0}}), .wdata(256'b0),
     .we(1'b0), .rdata(wrow_v)
   );

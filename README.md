@@ -151,14 +151,17 @@ thousand lost files:
 
 - DONE: leaf logic + unit sims + formal proofs + default-parameter
   regressions + Verilator benches with waves + first block GDS.
-- NEXT: the top is now an unrolled etched chain (embed -> 30-deep
-  `decoder_etched_stack` -> head, no loopback; each layer macro carries
-  its baked weights). Per-block GDS via `./build.sh gds` into `tiles/`,
-  then stitch (`./build.sh stitch`, KLayout batch) abuts the 32
-  top-level macros (embed + 30 layers + head) into
-  `tiles/mobilellm-125m.gds` — v1 places and merges; top wiring follows
-  per `architecture/pins.json`. Then: full-model Verilator run,
-  Sky130 signoff steps (CTS, PDN, LVS).
+  Since then: weights etched as metaprogrammed literals (lm_head,
+  RoPE flat-bus, gamma — all bit-exact vs hex), static NOMEM gate
+  green across all configs, hardened `mac_array` views promoted
+  (LEF/GDS/9-corner LIBs), bottom-up DAG driver (`depgraph.py` +
+  checkpoints + manifests + stall watchdog, no timeouts), and the
+  `docs/plan/bottom-up-build.md` execution plan.
+- NEXT: `ffn_tile` pilots hardened-macro attach (boxed MACs + views),
+  then `lm_head` re-runs at 250ns, then remaining consumers, then
+  layers sequentially, then stitch into `tiles/mobilellm-125m.gds`.
+  Parallel track: talking-tokens proof + the README magnum opus.
+  Sky130 signoff (CTS, PDN, LVS) follows the stitched GDS.
 
 ## Mini-roadmap (direction of record)
 
@@ -175,14 +178,14 @@ golden GDS is committed to the repo (no releases).
 1. **Ship a schematic.** Yosys netlist schematic (SVG/HTML) of the
    top-level LLM into this README, so the digital blocks are visible
    even before silicon shots land.
-2. **LibreLane GDS, trunk + dev.** Trunk: SRAM-capable RTL with
-   macros blackboxed (LVS waived) — one MAC tile GDS first, then
-   every non-weight tile, then merge; const-register synthesis is
-   the cheap gate before any of it. Dev branch: de-SRAM for the
-   via-ROM transfer — placement script on one MAC tile proven
-   against a numpy reference, then 30x1 replication, then the full
-   layer macro, then stitch. Preferred end state: separately
-   synthesized GDSes abutted, weights as via-ROM post-processing.
+2. **LibreLane GDS, bottom-up.** Weights etched as literals
+   (decoder+AND-OR, no `$readmemh` in synth) or boxed SRAM macros;
+   const-register NOMEM gate before any of it. `mac_array` hardened
+   once, reused as a boxed macro via `DEFINES` + `EXTRA_*` views;
+   tiles build in DAG order with checkpoints. Custom via-ROM macro
+   stays backlog — literals are its functional equivalent in
+   standard cells. Preferred end state: separately synthesized GDSes
+   abutted, macros placed, not re-mapped.
 3. **Commit the golden GDS.** That commit is the demo. DOD: tokens
    in/out verified mathematically against the software model, LVS
    clean on the final GDS via netgen, timing closed at least.
@@ -204,6 +207,15 @@ named command passes. Steps are ordered; each is one PR.
 - [x] LibreLane-via-adapter path with manual PDK — code committed.
 - [x] gdsfactory 9.51 in the albert venv.
 - [x] readmemh hygiene gate (`check_synth_hygiene.py`).
+- [x] Literal weight rollout — `lm_wrom_lit`, flat-bus RoPE,
+  `rmsnorm_gamma_lit`, all bit-exact vs hex; NOMEM ALL PASS.
+- [x] Bottom-up driver — DAG (`depgraph.py` + `REQUIRES`),
+  config-hash checkpoints, run manifests, stall watchdog,
+  no our-side timeout (`docs/plan/bottom-up-build.md`).
+- [x] `mac_array` macro views promoted (`views/` LEF/GDS/LIBs);
+  `ffn_tile` pilot wired (`MAC_BOX` + views).
+- [x] Data-taxonomy charter (`PRD/tools-research/data-taxonomy.md`)
+  recording the gdsfactory/xschem comparative study.
 
 ### Blocked
 
@@ -213,25 +225,24 @@ named command passes. Steps are ordered; each is one PR.
 
 ### Next (in order)
 
-- [ ] Literal emitter — hex → per-tile `localparam`. Done when
-  `--strict` hygiene passes with zero grandfathered sites.
-- [ ] Trunk checkpoint 1: single-MAC GDS, SRAM blackboxed.
-  Done when the GDS + DRC-clean report are committed.
-- [ ] Non-weight tiles synth + merge. Done when every tile dir has
-  a committed GDS.
-- [ ] Via-ROM generator + LEF/LIB/stubs. Done when via count equals
-  popcount(hex) on smallest and largest macro.
-- [ ] One-tile via proof vs numpy. Done when the tile TB matches
-  the software reference.
-- [ ] 30x1 abutment, then full layer macro. Done when the seam DRC
-  on 2 stamps is clean.
+- [ ] `ffn_tile` pilot GDS with boxed MACs. Done when the GDS
+  lands and placement shows macros, not flat logic.
+- [ ] `lm_head` re-run at 250ns. Done when GDS lands (timing no
+  longer the wall; budget is).
+- [ ] Consumer rollout — attention/inproj/outproj attach macros.
+  Done when every consumer config carries `DEFINES` + views.
+- [ ] Layer tiles synth, sequential. Done when all 30 GDS land.
 - [ ] Top assembly + LVS (netgen) + timing closure. Done when LVS
-  is clean and STA closes.
+  is clean and STA closes on the slowest tile's clock.
+- [ ] Talking-tokens proof + README magnum opus. Done when the
+  sim transcript and die shots are in this file.
 - [ ] Yosys netlist schematic (SVG/HTML) embedded in this README.
 
 ### Open questions
 
 - [ ] N=16 lock-in.
+- [ ] Macro placement proof (ffn pilot running) — boxed MACs place
+  and time through real delays, or the attach mechanism is wrong.
 - [ ] `u_wlm` deletion verify; `loop_mem_seq` prune.
 - [ ] Wire the bound stack (`emit_stack.py` output) into the top.
 - [ ] Activation-scale calibration (unit chain vs baked scales).

@@ -62,6 +62,17 @@ module attention_core #(
                SM_R = 5, SM_W = 6, AV = 7, OUTF = 8, YV = 9;
 
   // ---- RoPE sin/cos ROMs (Q4.12, 2048 rows) ----
+  // Static generate-loop indices (gp*32+gt) mean every read site is a
+  // compile-time constant: synth uses ONE shared flat-bus instance
+  // (constant slices), sim keeps the $readmemh arrays below.
+`ifdef __librelane__
+  // Shared flat tables: ONE instance exposes all 2048 words; read sites
+  // take constant slices (fold to wires). No per-site instances.
+  wire [2048*16-1:0] cos_all;
+  wire [2048*16-1:0] sin_all;
+  rope_cos_lit u_cosflat (.dout(cos_all));
+  rope_sin_lit u_sinflat (.dout(sin_all));
+`else
   reg signed [15:0] cos_rom [0:2047];
   reg signed [15:0] sin_rom [0:2047];
   // NETLIST_CLEAN (netlist JSON only): skip ROM preload so the
@@ -72,6 +83,7 @@ module attention_core #(
     $readmemh(SIN_F, sin_rom);
 `endif
   end
+`endif
 
   // ---- frame latches ----
   reg [QW-1:0] q_r;
@@ -106,8 +118,13 @@ module attention_core #(
         for (gt = 0; gt < 32; gt = gt + 1) begin : g_t
           wire signed [7:0] q0 = $signed(q_r[(gp*576+gh*64+2*gt)*8 +: 8]);
           wire signed [7:0] q1 = $signed(q_r[(gp*576+gh*64+2*gt+1)*8 +: 8]);
+`ifdef __librelane__
+          wire signed [15:0] cc = $signed(cos_all[(gp*32+gt)*16 +: 16]);
+          wire signed [15:0] ss = $signed(sin_all[(gp*32+gt)*16 +: 16]);
+`else
           wire signed [15:0] cc = cos_rom[gp*32+gt];
           wire signed [15:0] ss = sin_rom[gp*32+gt];
+`endif
           wire signed [24:0] r0w = (q0*cc - q1*ss) >>> 12;
           wire signed [24:0] r1w = (q0*ss + q1*cc) >>> 12;
           wire [7:0] b0 = (r0w > 127) ? 8'd127 : ((r0w < -128) ? 8'd128 : r0w[7:0]);
@@ -122,8 +139,13 @@ module attention_core #(
         for (gt = 0; gt < 32; gt = gt + 1) begin : g_t
           wire signed [7:0] k0 = $signed(k_r[(gp*192+gh*64+2*gt)*8 +: 8]);
           wire signed [7:0] k1 = $signed(k_r[(gp*192+gh*64+2*gt+1)*8 +: 8]);
+`ifdef __librelane__
+          wire signed [15:0] cc = $signed(cos_all[(gp*32+gt)*16 +: 16]);
+          wire signed [15:0] ss = $signed(sin_all[(gp*32+gt)*16 +: 16]);
+`else
           wire signed [15:0] cc = cos_rom[gp*32+gt];
           wire signed [15:0] ss = sin_rom[gp*32+gt];
+`endif
           wire signed [24:0] r0w = (k0*cc - k1*ss) >>> 12;
           wire signed [24:0] r1w = (k0*ss + k1*cc) >>> 12;
           wire [7:0] b0 = (r0w > 127) ? 8'd127 : ((r0w < -128) ? 8'd128 : r0w[7:0]);

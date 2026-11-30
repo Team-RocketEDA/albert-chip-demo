@@ -45,6 +45,11 @@ module outproj_tile #(
   // (SC_OM, SC_OSH); default 8 keeps stitch behavior).
   parameter [4:0] O_SH = 5'd8
 )(
+`ifdef RTL_RUNTIME_LAYER
+  input wire load_weights,
+  input wire [4:0] weight_layer,
+  input wire [4:0] runtime_shift,
+`endif
   input  wire             clk,
   input  wire             rst_n,
   input  wire [S*H*8-1:0] z_in,
@@ -81,9 +86,13 @@ module outproj_tile #(
   // WO table etched as constants. Slice rows are selected by the
   // (O_OFF+j_c) index — no per-slice hex split needed.
   reg [7:0] wo_img [0:H*H-1];
+  // Sim-only fallback image: synth (__librelane__) uses the boxed wide
+  // bank above, so $readmemh must never reach synthesis (static gate).
+`ifndef __librelane__
   initial begin
     if (!USE_SRAM_W) $readmemh(WO_FILE, wo_img);
   end
+`endif
 
   // Accum cell s*C+j fits S*C-1 by construction.
   wire [$clog2(S*C)-1:0]  aw  = s_c * C + j_c;
@@ -112,7 +121,14 @@ module outproj_tile #(
   // bank rows address (O_OFF+j)*(H/32)+p over the FULL table.
   wire [$clog2(H*NP)-1:0] wra = (O_OFF + j_c) * NP + p_c;
   wire [255:0] wrow;
-  sram_1r1w #(.W(256), .N(H*NP), .INIT_FILE(WO_WIDE_FILE)) u_wsram (
+  sram_1r1w #(.W(256), .N(H*NP), .INIT_FILE(WO_WIDE_FILE)
+`ifdef RTL_RUNTIME_LAYER
+    , .RUNTIME_FILE("o_proj_w32.hex")
+`endif
+) u_wsram (
+`ifdef RTL_RUNTIME_LAYER
+    .load_weights(load_weights), .weight_layer(weight_layer),
+`endif
     .clk(clk),
     .ra(wra), .wa({$clog2(H*NP){1'b0}}), .wdata(256'b0), .we(1'b0),
     .rdata(wrow)
@@ -158,6 +174,9 @@ module outproj_tile #(
   // Per-use requant: full-width acc in, clip to int8 out. The parent
   // drives unity (256/0) until the act*wt/out coefficient bank lands.
   requant #(.W(8), .SHIFT(O_SH)) u_requant (
+`ifdef RTL_RUNTIME_LAYER
+    .runtime_shift(runtime_shift),
+`endif
     .clk(clk), .rst_n(rst_n), .acc_wide(acc_rdb),
     .scale(cfg_scale), .zero(cfg_zero), .act_int(rq_byte), .valid()
   );

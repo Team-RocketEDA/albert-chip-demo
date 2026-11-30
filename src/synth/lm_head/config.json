@@ -1,9 +1,9 @@
 {
   "DESIGN_NAME": "lm_head",
-  "VERILOG_FILES": ["src/components/fifo_sync.v", "src/components/lm_head.v", "src/components/lm_wrom.v", "src/components/mac_array.v", "src/components/seq_fsm.v", "src/components/sram_1r1w.v"],
-  "blackbox_models": ["src/components/sram_1r1w.v", "src/components/lm_wrom.v", "src/synth/lm_head/lm_wrom.lib"],
+  "VERILOG_FILES": ["src/components/fifo_sync.v", "src/components/lm_head.v", "src/generated/lm_wrom_lit.v", "src/components/mac_array.v", "src/components/seq_fsm.v", "src/components/sram_1r1w.v"],
+  "blackbox_models": ["src/components/sram_1r1w.v"],
   "CLOCK_PORT": "clk",
-  "CLOCK_PERIOD": 25,
+  "CLOCK_PERIOD": 250,
   "PDK": "sky130A",
   "STD_CELL_LIBRARY": "sky130_fd_sc_hd",
   "LIB": {
@@ -15,6 +15,6 @@
   "DEFAULT_CORNER": "nom_tt_025C_1v80",
   "SYNTH_STRATEGY": "AREA 0",
   "FP_SIZING": "absolute",
-  "DIE_AREA": [0, 0, 600, 600],
+  "DIE_AREA": [0, 0, 2000, 2000],
   "RUN_TAG": "demo"
 }

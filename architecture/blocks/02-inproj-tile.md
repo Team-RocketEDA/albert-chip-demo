@@ -17,6 +17,9 @@ stream through FIFOs.
    in SRAM.
 2. w_sram_bank (`sram_1r1w`, STATIONARY). Holds W slice `[960x576]` int8.
    Wide row read, no write port during inference; host-loaded once.
+   Weight-source rule: synth binds the boxed wide banks (`USE_SRAM_W=1`);
+   the `$readmemh` pinned image is a sim-only fallback (`USE_SRAM_W=0`,
+   ifdef'd out of synth).
 3. mac_array (`mac_array #(8,32)`). `avec,bvec: in: 32x8b` -> `psum: out:
    32b`. `psum_out[j] += sum_p a[p]*b[p]` per cycle; 32 MACs/cycle;
    chunk loop over K=576 in 18 passes of 32.

@@ -256,3 +256,4 @@ src/generated/
 # Parametric chunk P&R dirs (gen_chunk_configs.sh exhaust for --chunk;
 # mono layer goldens in src/synth/layer*_etched/ stay tracked).
 src/synth/*_inproj_c*/
+.claude/*.local.md

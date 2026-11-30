@@ -12,12 +12,35 @@ Regenerate everything (from repo root):
 bash src/synth/gen_layer_configs.sh
 ```
 
-## Order: small blocks first, layers one at a time
+## Order: small blocks first, layers one at a time (bottom-up)
 
 Run ONE block per invocation. Each `layerN_etched` dir is sized for ONE
 layer macro only (DIE 2000) — never the full 30-layer model in one run
 (OOM kills; keep each block small). Do the small leaves first to shake
-out the toolchain, then layers sequentially:
+out the toolchain, then layers sequentially.
+
+Bottom-up macro guarantee: `mac_array` hardens FIRST. Its completion
+promotes views to `src/synth/mac_array/views/` (LEF + GDS + 9-corner
+LIBs — the only stable paths consumer configs may reference, never
+`out/`). Consumer tiles attach via `blackbox_models` + `EXTRA_LEFS` /
+`EXTRA_GDS` / `EXTRA_LIBS`; `run_tile.py` forwards them into the flow
+config and fails in milliseconds if a view is missing — a later step
+never starts without its inputs. `ffn_tile` is the pilot (3 MAC
+instances); roll out to remaining consumers after it proves.
+Leaf-top rule: a module that is both a hardening top and a consumer
+leaf (`mac_array`) must not carry an unconditional `(* blackbox *)`
+guard — that would empty its own run. Consumers box it with
+`-DMAC_BOX=1` (config `DEFINES`) + `EXTRA_*` views. Note:
+`blackbox_models` is inert (LibreLane warns unknown key); the
+`(* blackbox *)` attribute from the flag is the real box.
+
+DAG of prerequisites: a tile config may declare `"REQUIRES":
+["producer", ...]`. `./build.sh gds <tile>` treats the tile as the
+head and runs the resolved graph end-to-end first (producers before
+consumers, duplicates removed, seed order otherwise kept); `gds all`
+seeds the full curated order. Unknown tiles, unknown deps, and cycles
+fail with a message before anything runs. `src/synth/depgraph.py` owns
+resolution; `build.sh` only iterates its output.
 
 ```bash
 bash src/synth/mac_array/run.sh          # 480  — smoke test first

@@ -9,12 +9,14 @@
 //
 // Datapath (all operators inferred +, -, *, >>>, if/case; no new
 // single-operator modules):
-//  INFRAME: x_in frame words stream through u_inffo (64B skid) into x_reg.
-//  GATEUP:  gate/up mac_arrays run in PARALLEL lockstep, single-lane
-//           streaming (lane0 = x*w, lanes 1..31 zero) rate-matched to the
-//           single-port weight SRAMs (1 byte/cycle). 576 cycles fold the
-//           H dim (== 18x32-lane chunks); per-row running acc in mac_array.
-//  SILU:    time-muxed single silu_lut: gq = sat_s16((g_psum*G_MUL)
+//  INFRAME: x_in frame words stream through u_inffo (64B skid) into the
+//           x-frame SRAM bank (W=8 byte writes, 1B/cycle; primed reads
+//           like the weight banks).
+//  GATEUP:  gate/up MACs run in lockstep. Packed files enable 32 lanes
+//           per cycle (18 folds at H=576). Byte images retain one lane.
+//           Gate/up psums decouple through a 1-deep skid (GCAP latches,
+//           SILUSET consumes same-j) — no frame storage; SiLU runs inline.
+//  SILU:    time-muxed single silu_lut: gq = sat_s16((gsk_r*G_MUL)
 //           >>> G_SH) feeds the LUT. TRAP AVOIDED: the skeleton fed
 //           gate_psum[15:0] (low 16 bits = mod-2^16 garbage for large
 //           psums); the LUT domain is s16 Q4.12, so the psum is
@@ -63,8 +65,22 @@ module ffn_tile #(
   parameter [15:0] P_MUL = 16'd1,
   parameter [4:0]  P_SH  = 5'd20,
   parameter [15:0] RQ_MUL = 16'd1,
-  parameter [4:0]  RQ_SH  = 5'd6
+  parameter [4:0]  RQ_SH  = 5'd6,
+  parameter WG_WIDE_FILE = "",
+  parameter WU_WIDE_FILE = ""
 )(
+`ifdef RTL_RUNTIME_LAYER
+  input wire load_weights,
+  input wire [4:0] weight_layer,
+  input wire [15:0] G_mul,
+  input wire [4:0] G_shift,
+  input wire [15:0] U_mul,
+  input wire [4:0] U_shift,
+  input wire [15:0] P_mul,
+  input wire [4:0] P_shift,
+  input wire [15:0] RQ_mul,
+  input wire [4:0] RQ_shift,
+`endif
   input  wire              clk,
   input  wire              rst_n,
   input  wire [S*H*8-1:0]  x_in,
@@ -78,11 +94,21 @@ module ffn_tile #(
   localparam SW = (S > 1) ? $clog2(S) : 1;
   localparam JW = (FF > 1) ? $clog2(FF) : 1;
   localparam NW = S*H*8/512; // 64B input words per frame
+`ifdef RTL_RUNTIME_LAYER
+  localparam WIDE_GU = 1;
+`else
+  localparam WIDE_GU = WG_WIDE_FILE != "" && WU_WIDE_FILE != "";
+`endif
+  localparam LANES = WIDE_GU ? 32 : 1;
+  localparam FOLDS = H / LANES;
+  localparam XAW = (S*FOLDS > 1) ? $clog2(S*FOLDS) : 1; // x-frame bank address width
   localparam WW = FF / 8;    // 64-bit h words per row through the mid fifo
   localparam AW = (FF*H > 1) ? $clog2(FF*H) : 1; // weight-bank address width
 
   // Full-dim contract: FF splits into 8-wide words for the mid path.
   initial begin
+    if ((WG_WIDE_FILE != "") != (WU_WIDE_FILE != "") || H % LANES != 0)
+      $error("ffn_tile: wide gate/up requires both images and H divisible by 32");
     if (FF % 8 != 0) begin
       $error("ffn_tile: FF=%0d must be a multiple of 8", FF);
     end
@@ -96,7 +122,7 @@ module ffn_tile #(
     ST_MIDPUSH = 5'd9, ST_MIDPOP = 5'd10,
     ST_DCLR = 5'd11, ST_DPRIME = 5'd12, ST_DSTREAM = 5'd13, ST_DCAP = 5'd14,
     ST_RQFILL = 5'd15, ST_RQRUN = 5'd16, ST_RQFLUSH = 5'd17,
-    ST_DONE = 5'd18;
+    ST_DONE = 5'd18, ST_INFWR = 5'd19;
   reg [4:0] state_q;
 
   reg [SW-1:0] s_cnt;
@@ -108,25 +134,54 @@ module ffn_tile #(
   reg [12:0]   w_cnt;   // input word index, 0..NW-1
 
   // ---- datapath regs ----
-  reg [7:0] x_reg [0:S*H-1];
-  reg signed [31:0] g_psum [0:S-1][0:FF-1];
-  reg signed [31:0] u_psum [0:S-1][0:FF-1];
+  // NOTE: no frame-sized flop arrays. Gate/up psums couple through a
+  // 1-deep skid (gsk_r/usk_r, see below); the X frame lives in the
+  // x-frame SRAM bank (u_xbuf); only h8r (one row) and y_reg (packed
+  // at DONE for the combinational parent pack) remain flops.
   reg signed [7:0]  h8r [0:FF-1];
   reg [7:0] y_reg [0:S*H-1];
-  reg [7:0]  x_d;                 // 1-cycle delayed X byte (SRAM latency)
+  reg signed [31:0] gsk_r;        // 1-deep psum skid: GCAP latches the
+  reg signed [31:0] usk_r;        // row's (g,u) dot; SILUSET consumes it
+  reg [511:0] inf_hold;           // popped input word held for byte writes
+  reg [5:0]  bcnt;                // byte index within the held input word
   reg [7:0]  h_d;                 // 1-cycle delayed h byte (SRAM latency)
   reg [63:0] h_dword;             // h row popped from mid fifo
   reg signed [15:0] silu_in_r;
   reg signed [15:0] uq_r;         // latched with silu input for the mult
   reg [9:0] re_ra;                // accum drain read address
 
+`ifdef RTL_RUNTIME_LAYER
+  wire [15:0] G_active_mul = G_mul;
+  wire [4:0] G_active_shift = G_shift;
+`else
+  wire [15:0] G_active_mul = G_MUL;
+  wire [4:0] G_active_shift = G_SH;
+`endif
+`ifdef RTL_RUNTIME_LAYER
+  wire [15:0] U_active_mul = U_mul;
+  wire [4:0] U_active_shift = U_shift;
+`else
+  wire [15:0] U_active_mul = U_MUL;
+  wire [4:0] U_active_shift = U_SH;
+`endif
+`ifdef RTL_RUNTIME_LAYER
+  wire [15:0] P_active_mul = P_mul;
+  wire [4:0] P_active_shift = P_shift;
+`else
+  wire [15:0] P_active_mul = P_MUL;
+  wire [4:0] P_active_shift = P_SH;
+`endif
+`ifdef RTL_RUNTIME_LAYER
+  wire [15:0] RQ_active_mul = RQ_mul;
+`else
+  wire [15:0] RQ_active_mul = RQ_MUL;
+`endif
   // ---- child wires ----
   wire [31:0] gate_psum_w, up_psum_w, down_psum_w;
   wire [511:0] inf_rdata;
   wire inf_full, inf_empty;
   wire [127:0] mid_rdata;
   wire mid_full, mid_empty;
-  wire [7:0]   g_rdata, u_rdata, d_rdata;
   wire [15:0]  silu_g;
   wire [31:0]  acc_rda;
   wire [7:0]   y_act;
@@ -137,33 +192,27 @@ module ffn_tile #(
   wire [5:0]  ilp_nc, olp_nc;
   wire        fifo_rd_nc, layer_done_nc;
 
-  // X/gate/up/down lane bytes (single active lane, rest zero).
-  wire [255:0] gu_avec = {248'd0, x_d};
-  wire [255:0] g_bvec  = {248'd0, g_rdata};
-  wire [255:0] u_bvec  = {248'd0, u_rdata};
+  // Gate/up consume one bank word; down uses lane zero.
+  wire [LANES*8-1:0] x_brdata, g_word, u_word;
+  wire [255:0] gu_avec = {{(256-LANES*8){1'b0}}, x_brdata};
+  wire [255:0] g_bvec = {{(256-LANES*8){1'b0}}, g_word};
+  wire [255:0] u_bvec = {{(256-LANES*8){1'b0}}, u_word};
+  wire [7:0] d_rdata;
   wire [255:0] d_avec  = {248'd0, h_d};
   wire [255:0] d_bvec  = {248'd0, d_rdata};
 
   wire [511:0] inf_wdata = x_in[w_cnt*512 +: 512];
-  // Weight-read issue: the single-port SRAMs return rdata one cycle after
-  // ra is sampled, while x_d/h_d (regs) advance the same cycle. To land
-  // the consume pair (x[k],w[k]) on the same mac edge, the stream states
-  // issue ra one slot AHEAD (k+1); GCLR/DCLR+GPRIME/DPRIME prime slot 0
-  // (ra=j*H / i*FF, x_d/h_d=x[0]/h[0]) so the first consume aligns.
-  wire [AW-1:0] g_ra = (state_q == ST_GSTREAM) ? (j_cnt*H + k_cnt + 1)
-                                                    : (j_cnt*H);
-  wire [AW-1:0] u_ra = (state_q == ST_GSTREAM) ? (j_cnt*H + k_cnt + 1)
-                                                    : (j_cnt*H);
+  // Down weights are addressed one byte ahead to align with h_d.
   wire [AW-1:0] d_ra = (state_q == ST_DSTREAM) ? (i_cnt*FF + wk_cnt*8 + kk_cnt + 1)
                                                     : (i_cnt*FF + wk_cnt*8);
 
   // SiLU-stage combinational taps (shared single LUT, time-muxed).
   // Raw s8-dots widen through the calibrated (MUL,SH) point into the
   // SiLU Q4.12 domain (units of 1/4096). Defaults: (1,2) = legacy >>>2.
-  wire signed [47:0] gsh_full = $signed(g_psum[s_cnt][j_cnt]) * $signed(G_MUL);
-  wire signed [47:0] ush_full = $signed(u_psum[s_cnt][j_cnt]) * $signed(U_MUL);
-  wire signed [47:0] gsh_cur = gsh_full >>> G_SH;
-  wire signed [47:0] ush_cur = ush_full >>> U_SH;
+  wire signed [47:0] gsh_full = $signed(gsk_r) * $signed(G_active_mul);
+  wire signed [47:0] ush_full = $signed(usk_r) * $signed(U_active_mul);
+  wire signed [47:0] gsh_cur = gsh_full >>> G_active_shift;
+  wire signed [47:0] ush_cur = ush_full >>> U_active_shift;
   wire signed [15:0] gq_cur =
     (gsh_cur > 48'sd32767) ? 16'sd32767 :
     (gsh_cur < -48'sd32768) ? -16'sd32768 : gsh_cur[15:0];
@@ -182,28 +231,58 @@ module ffn_tile #(
   wire mid_wr  = (state_q == ST_MIDPUSH) && !mid_full;
   wire mid_rd  = (state_q == ST_MIDPOP) && !mid_empty;
   wire row_irq   = (state_q == ST_RQFLUSH);
-  wire tile_irq  = ((state_q == ST_GCAP) && (j_cnt == FF-1)) ||
+  wire tile_irq  = ((state_q == ST_SILUCAP) && (j_cnt == FF-1)) ||
                    ((state_q == ST_DCAP) && (i_cnt == H-1));
   wire frame_irq = (state_q == ST_RQFLUSH) && (s_cnt == S-1);
 
   // Inferred 16x16 -> 32-bit elementwise product + fxp rescale.
-  // The calibrated (P_MUL,P_SH) point maps the Q4.12 x Q4.12 product
+  // The calibrated (P_active_mul,P_SH) point maps the Q4.12 x Q4.12 product
   // into the h int8 domain. Default (1,20) = legacy >>>20.
   wire signed [31:0] prod_raw = $signed(silu_g) * $signed(uq_r);
-  wire signed [47:0] prod_cur = prod_raw * $signed(P_MUL);
-  wire signed [47:0] hsh_cur = prod_cur >>> P_SH;
+  wire signed [47:0] prod_cur = prod_raw * $signed(P_active_mul);
+  wire signed [47:0] hsh_cur = prod_cur >>> P_active_shift;
 
   fifo_sync #(.W(512), .D(2)) u_inffo (
     .clk(clk), .rst_n(rst_n), .wdata(inf_wdata), .wr(inf_wr),
     .rd(inf_rd), .rdata(inf_rdata), .full(inf_full), .empty(inf_empty)
   );
-  sram_1r1w #(.W(8), .N(FF*H), .INIT_FILE(WG_FILE)) u_gatew (
-    .clk(clk), .ra(g_ra), .wa({AW{1'b0}}), .wdata(8'b0), .we(1'b0),
-    .rdata(g_rdata)
+  // The activation and weight banks share one-cycle registered reads.
+  // Prime word zero, then issue the next word on every MAC cycle.
+  localparam GAW = $clog2(FF*FOLDS);
+  wire [9:0] read_fold = (state_q == ST_GSTREAM && k_cnt < FOLDS-1)
+                        ? k_cnt + 10'd1 : 10'd0;
+  wire [GAW-1:0] gu_ra = GAW'(j_cnt*FOLDS + read_fold);
+  wire [XAW-1:0] x_ra = XAW'(s_cnt*FOLDS + read_fold);
+  wire [XAW-1:0] x_wa = XAW'(w_cnt*(64/LANES) + bcnt/LANES);
+  wire [LANES*8-1:0] x_wdata = inf_hold[bcnt*8 +: LANES*8];
+  wire x_we = (state_q == ST_INFWR);
+  sram_1r1w #(.W(LANES*8), .N(S*FOLDS)) u_xbuf (
+    .clk(clk), .ra(x_ra), .wa(x_wa), .wdata(x_wdata), .we(x_we),
+    .rdata(x_brdata)
   );
-  sram_1r1w #(.W(8), .N(FF*H), .INIT_FILE(WU_FILE)) u_upw (
-    .clk(clk), .ra(u_ra), .wa({AW{1'b0}}), .wdata(8'b0), .we(1'b0),
-    .rdata(u_rdata)
+  sram_1r1w #(.W(LANES*8), .N(FF*FOLDS),
+              .INIT_FILE(WIDE_GU ? WG_WIDE_FILE : WG_FILE)
+`ifdef RTL_RUNTIME_LAYER
+    , .RUNTIME_FILE("gate_proj_w32.hex")
+`endif
+) u_gatew (
+`ifdef RTL_RUNTIME_LAYER
+    .load_weights(load_weights), .weight_layer(weight_layer),
+`endif
+    .clk(clk), .ra(gu_ra), .wa({GAW{1'b0}}), .wdata({LANES*8{1'b0}}),
+    .we(1'b0), .rdata(g_word)
+  );
+  sram_1r1w #(.W(LANES*8), .N(FF*FOLDS),
+              .INIT_FILE(WIDE_GU ? WU_WIDE_FILE : WU_FILE)
+`ifdef RTL_RUNTIME_LAYER
+    , .RUNTIME_FILE("up_proj_w32.hex")
+`endif
+) u_upw (
+`ifdef RTL_RUNTIME_LAYER
+    .load_weights(load_weights), .weight_layer(weight_layer),
+`endif
+    .clk(clk), .ra(gu_ra), .wa({GAW{1'b0}}), .wdata({LANES*8{1'b0}}),
+    .we(1'b0), .rdata(u_word)
   );
   // Cross-cycle accumulation folds through acc_in (leaf contract): the
   // running sum feeds back into acc_in; clr resets it per output.
@@ -224,17 +303,25 @@ module ffn_tile #(
   genvar gj;
   generate
     for (gj = 0; gj < 16; gj = gj + 1) begin : g_mid
-      if (gj < 8)
+      if (gj < 8) begin : g_lo
         assign mid_wdata[gj*8 +: 8] = h8r[wk_cnt*8+gj];
-      else
+      end else begin : g_hi
         assign mid_wdata[gj*8 +: 8] = 8'd0;
+      end
     end
   endgenerate
   fifo_sync #(.W(128), .D(8)) u_midffo (
     .clk(clk), .rst_n(rst_n), .wdata(mid_wdata), .wr(mid_wr),
     .rd(mid_rd), .rdata(mid_rdata), .full(mid_full), .empty(mid_empty)
   );
-  sram_1r1w #(.W(8), .N(H*FF), .INIT_FILE(WD_FILE)) u_downw (
+  sram_1r1w #(.W(8), .N(H*FF), .INIT_FILE(WD_FILE)
+`ifdef RTL_RUNTIME_LAYER
+    , .RUNTIME_FILE("down_proj_pt.hex")
+`endif
+) u_downw (
+`ifdef RTL_RUNTIME_LAYER
+    .load_weights(load_weights), .weight_layer(weight_layer),
+`endif
     .clk(clk), .ra(d_ra), .wa({AW{1'b0}}), .wdata(8'b0), .we(1'b0),
     .rdata(d_rdata)
   );
@@ -246,11 +333,14 @@ module ffn_tile #(
     .clk(clk), .ra(re_ra), .rb(10'd0), .wa(i_cnt), .wdata(down_psum_w),
     .we(acc_we), .rda(acc_rda), .rdb()
   );
-  // Exit requant: calibrated (RQ_MUL,RQ_SH) maps down-dots into the
+  // Exit requant: calibrated (RQ_active_mul,RQ_SH) maps down-dots into the
   // residual int8 domain. Default (1,6) = legacy gain 1/64.
   requant #(.W(8), .SHIFT(RQ_SH)) u_yrequant (
+`ifdef RTL_RUNTIME_LAYER
+    .runtime_shift(RQ_shift),
+`endif
     .clk(clk), .rst_n(rst_n), .acc_wide(acc_rda),
-    .scale(RQ_MUL), .zero(16'h0000), .act_int(y_act), .valid(y_vld)
+    .scale(RQ_active_mul), .zero(16'h0000), .act_int(y_act), .valid(y_vld)
   );
   // Tile tracker: consumes real row/tile/frame pulses for system phase
   // visibility (phase_sel/cal_addr). Local FSM sequences the datapath;
@@ -270,20 +360,22 @@ module ffn_tile #(
   assign y_valid = (state_q == ST_DONE);
   assign done    = (state_q == ST_DONE);
 
-  genvar gi;
+  // Row-major pack, nested so no single loop exceeds lint unroll limits.
+  genvar gs, gh;
   generate
-    for (gi = 0; gi < S*H; gi = gi + 1) begin : g_yo
-      assign y_out[gi*8 +: 8] = y_reg[gi];
+    for (gs = 0; gs < S; gs = gs + 1) begin : g_yo_r
+      for (gh = 0; gh < H; gh = gh + 1) begin : g_yo_c
+        assign y_out[(gs*H+gh)*8 +: 8] = y_reg[gs*H+gh];
+      end
     end
   endgenerate
 
-  integer b;
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       state_q <= ST_IDLE;
       s_cnt <= {SW{1'b0}}; k_cnt <= 10'd0; j_cnt <= {JW{1'b0}};
       i_cnt <= 10'd0; kk_cnt <= 3'd0; wk_cnt <= 8'd0; w_cnt <= 13'd0;
-      x_d <= 8'd0; h_d <= 8'd0; h_dword <= 64'd0;
+      h_d <= 8'd0; h_dword <= 64'd0;
       silu_in_r <= 16'sd0; uq_r <= 16'sd0; re_ra <= 10'd0;
     end else begin
       case (state_q)
@@ -301,18 +393,25 @@ module ffn_tile #(
         end
         ST_INFPOP: begin
           if (!inf_empty) begin
-              for (b = 0; b < 64; b = b + 1)
-              x_reg[w_cnt*64+b] <= inf_rdata[b*8 +: 8];
-            if (w_cnt == NW-1) begin
-              w_cnt <= 13'd0; s_cnt <= {SW{1'b0}}; j_cnt <= {JW{1'b0}};
-              state_q <= ST_GCLR;
-            end else begin
-              w_cnt <= w_cnt + 13'd1;
-              state_q <= ST_INFPUSH;
-            end
+            inf_hold <= inf_rdata;
+            bcnt <= 6'd0;
+            state_q <= ST_INFWR;
           end
         end
-        // ---- gate/up mats, parallel lockstep, single-lane stream ----
+        // Word-at-a-time frame store into the x bank (single write port;
+        // two cycles per 512-bit input word in wide mode).
+        ST_INFWR: begin
+          if (bcnt < 64-LANES) begin
+            bcnt <= bcnt + 6'(LANES);
+          end else if (w_cnt == NW-1) begin
+            w_cnt <= 13'd0; s_cnt <= {SW{1'b0}}; j_cnt <= {JW{1'b0}};
+            state_q <= ST_GCLR;
+          end else begin
+            w_cnt <= w_cnt + 13'd1;
+            state_q <= ST_INFPUSH;
+          end
+        end
+        // ---- gate/up mats, parallel lockstep, word stream ----
         ST_GCLR: begin
           k_cnt <= 10'd0;
           wk_cnt <= 8'd0;
@@ -320,32 +419,27 @@ module ffn_tile #(
           // up as its drain index; without this the next row's DOWN
           // starts at i=H-1 and computes a single row).
           i_cnt <= 10'd0;
-          x_d <= x_reg[s_cnt*H];
           state_q <= ST_GPRIME;
         end
-        // Prime cycle: lets slot-0 weight (ra=j*H, sampled at the GCLR
-        // edge) land on rdata while x_d already holds x[0]; ce stays 0.
+        // Prime cycle: slot-0 x/weight (ra sampled at the GCLR edge) land
+        // on rdata while ce stays 0. The MAC consumes both bank outputs directly.
         ST_GPRIME: begin
           state_q <= ST_GSTREAM;
         end
         ST_GSTREAM: begin
-          if (k_cnt < H-1) begin
-            x_d <= x_reg[s_cnt*H + k_cnt + 1];
+          if (k_cnt < FOLDS-1) begin
             k_cnt <= k_cnt + 10'd1;
           end else begin
             state_q <= ST_GCAP;
           end
         end
+        // Producer-consumer handshake, structural: GCAP latches the row's
+        // (g,u) dot into the 1-deep skid; SILUSET (next state, same j)
+        // consumes it. No frame storage between gate and SiLU.
         ST_GCAP: begin
-          g_psum[s_cnt][j_cnt] <= gate_psum_w;
-          u_psum[s_cnt][j_cnt] <= up_psum_w;
-          if (j_cnt < FF-1) begin
-            j_cnt <= j_cnt + 1'b1;
-            state_q <= ST_GCLR;
-          end else begin
-            j_cnt <= {JW{1'b0}};
-              state_q <= ST_SILUSET;
-          end
+          gsk_r <= gate_psum_w;
+          usk_r <= up_psum_w;
+          state_q <= ST_SILUSET;
         end
         // ---- SiLU pipe: time-muxed single LUT + inferred 16x16 mult ----
         ST_SILUSET: begin
@@ -359,7 +453,7 @@ module ffn_tile #(
           else h8r[j_cnt] <= hsh_cur[7:0];
           if (j_cnt < FF-1) begin
             j_cnt <= j_cnt + 1'b1;
-            state_q <= ST_SILUSET;
+            state_q <= ST_GCLR;
           end else begin
             j_cnt <= {JW{1'b0}};
             state_q <= ST_MIDPUSH;

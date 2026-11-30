@@ -20,6 +20,9 @@ module requant #(
   parameter W = 8,
   parameter SHIFT = 8
 )(
+`ifdef RTL_RUNTIME_LAYER
+  input wire [4:0] runtime_shift,
+`endif
   input  wire             clk,
   input  wire             rst_n,
   input  wire [31:0]      acc_wide,
@@ -36,7 +39,12 @@ module requant #(
   // 32b x 16b -> full 48b product (exact, no rounding here).
   wire signed [47:0] prod = acc_s * scale_s;
   // Arithmetic shift: exact floor(prod / 2^SHIFT), sign-preserving.
-  wire signed [47:0] shr  = prod >>> SHIFT;
+`ifdef RTL_RUNTIME_LAYER
+  wire signed [47:0] shr = prod >>> runtime_shift;
+`endif
+`ifndef RTL_RUNTIME_LAYER
+  wire signed [47:0] shr = prod >>> SHIFT;
+`endif
   // Widen before the offset add so the addition itself cannot wrap.
   wire signed [48:0] biased = $signed({shr[47], shr})
                             + $signed({{33{zero_s[15]}}, zero_s});

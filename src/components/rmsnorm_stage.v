@@ -27,12 +27,20 @@ module rmsnorm_stage #(
   // Baked gamma binding (etched path): Q8.8 table, one s16 lane per col
   // (see weights/bake/emit_norms.py). Default keeps the stitch golden.
   parameter GN_FILE = `RN_GN_PATH,
+`ifdef RTL_RUNTIME_LAYER
+  parameter RUNTIME_NORM = "input_layernorm",
+`endif
   // Exit-requant gain select: yq = clip((y*1) >>> YQ_SHIFT). Default 8
   // keeps the integer-part (x1.0 scale) stitch behavior; etched layers
   // use 4 (x16 scale, 4 fractional bits, codes ~+/-96 for typical
   // normalized magnitudes). Calibration absorbs the scale uniformly.
   parameter [4:0] YQ_SHIFT = 5'd8
 )(
+`ifdef RTL_RUNTIME_LAYER
+  input wire load_weights,
+  input wire [4:0] weight_layer,
+  input wire [4:0] runtime_shift,
+`endif
   input  wire              clk,
   input  wire              rst_n,
   input  wire [S*H*8-1:0] x_in, // int8 entry; s8<<8 widen inside (doc 05)
@@ -60,17 +68,32 @@ module rmsnorm_stage #(
   reg [2:0] wcnt;  // WAIT 6-cycle count
   reg       run;   // holds u_norm in reset until arming in_valid
 
-  reg signed [15:0] gmem [0:H-1];     // weight-stationary gamma (Q8.8)
-  reg [7:0]  yq_mem [0:N-1];          // exit-requant int8 frame
-  reg [S*H*16-1:0] y_packed;          // FXP16 out frame (clocked pack)
-
+  wire [9:0] g_addr;                  // gamma select: row 0 at reset, column after
+  wire signed [15:0] g_row;           // weight-stationary gamma (Q8.8)
+`ifdef __librelane__
+  // Synth: metaprogrammed literals (src/generated/rmsnorm_gamma_lit.v).
+  // H here = words per read (1); VROWS = 576 rows matches default H.
+  rmsnorm_gamma_lit #(.H(1), .VROWS(576), .WB(16)) u_grom (.addr(g_addr), .dout(g_row));
+`else
+  reg signed [15:0] gmem [0:H-1];
+  assign g_row = $signed(gmem[g_addr]);
+`ifdef RTL_RUNTIME_LAYER
+  always @(posedge clk)
+    if (load_weights)
+      $readmemh($sformatf("weights/bake/layer%0d_%s_q88.hex", weight_layer, RUNTIME_NORM), gmem);
+`endif
   // NETLIST_CLEAN (netlist JSON only): skip ROM preload so the
   // render shows clean blocks. Sim/synth never define it.
   initial begin
 `ifndef NETLIST_CLEAN
+`ifndef RTL_RUNTIME_LAYER
     $readmemh(GN_FILE, gmem);
 `endif
+`endif
   end
+`endif
+  reg [7:0]  yq_mem [0:N-1];          // exit-requant int8 frame
+  reg [S*H*16-1:0] y_packed;          // FXP16 out frame (clocked pack)
 
   // yq_out mirrors the exit-requant frame (combinational pack of yq_mem,
   // same style as the ffn y_out pack). yq_valid goes sticky at ST_DONE
@@ -104,7 +127,8 @@ module rmsnorm_stage #(
   wire signed [7:0]  r_sat = (r_ext > 9'sd127) ? 8'sd127 :
                              (r_ext < -9'sd128) ? -8'sd128 : r_ext[7:0];
   wire signed [15:0] r_w = {r_sat, 8'b0};
-  wire signed [15:0] g_w = (state == ST_IDLE) ? gmem[0] : gmem[use_col];
+  assign g_addr = (state == ST_IDLE) ? 10'd0 : use_col;
+  wire signed [15:0] g_w = g_row;
 
   wire        norm_rst_n = rst_n & run;
   wire [15:0] norm_y;
@@ -122,6 +146,9 @@ module rmsnorm_stage #(
   wire [7:0] rq_byte;
   wire       rq_valid;
   requant #(.W(8), .SHIFT(YQ_SHIFT)) u_rq (
+`ifdef RTL_RUNTIME_LAYER
+    .runtime_shift(runtime_shift),
+`endif
     .clk(clk), .rst_n(rst_n),
     .acc_wide({{16{norm_y[15]}}, norm_y}),
     .scale(16'h0001), .zero(16'h0000),

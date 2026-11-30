@@ -51,7 +51,7 @@ module rmsnorm_d #(
                    ST_NR   = 3'd2,
                    ST_DEN  = 3'd3,
                    ST_OUT  = 3'd4;
-  localparam signed [31:0] SQRT2_C = 32'd1520270860; // round(sqrt(2)*2^30)
+  localparam signed [31:0] SQRT2_C = 32'd1518500250; // round(sqrt(2)*2^30)
 
   reg [2:0] state;
   reg [9:0] cnt; // sized for D <= 1024

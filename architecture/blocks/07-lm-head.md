@@ -20,6 +20,13 @@ A. LAST_BUF (last-slot select). `last_vec = stream[S-1]`; earlier slots
 B. WLM_SRAM (`sram_1r1w`, STATIONARY). Holds Wlm rows `[32000x576]` int8
    (18MB; 32000 of 32768 rows used). Row read, no write port during
    inference; host-written once. OSS: OpenRAM `sram1rw` banked.
+   Weight-source rule: sim `$readmemh` ROM; synth (`__librelane__`)
+   binds `lm_wrom_lit` metaprogrammed literals (decoder+AND-OR, no
+   memory). Stitch golden uses a 16-row subset (`VROWS=16`); the full
+   32k vocab is the Verilator stretch path. Full-vocab rule: flat
+   broadcast is impossible at 18MB — the 32k path MUST be indexed
+   (wordline ROM, one vocab shard per tile/chip, row address per
+   cycle), never one flat bus.
 C. LM_MAC (`mac_array #(8,32)`). `psum[k] += sum_p x[p]*Wlm[k,p]` over
    576/32 = 18 passes per class row; 32000 rows sequenced by the head FSM.
    OPERATION mul/add: digital synthesized ALU. Full-576 vs 32-lane
