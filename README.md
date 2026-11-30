@@ -2,7 +2,7 @@
   <img src=".github/assets/rocketide-logo.svg" width="72" height="72" alt="RocketIDE logo">
 </p>
 
-<h1 align="center">MobileLLM-125M Decoder Chip — vibe-coded silicon</h1>
+<h1 align="center">MobileLLM-125M Decoder Chip</h1>
 
 <p align="center"><sub>Part of <a href="https://github.com/Team-RocketEDA/RocketIDE"><b>RocketIDE</b></a> · demo project</sub></p>
 
@@ -130,7 +130,7 @@ rmsnorm formal proof PASS.
 
 ## How rocket-engine helped
 
-The engine is what makes vibe-coding a chip tractable instead of a
+The engine is what makes building a chip tractable instead of a
 thousand lost files:
 
 - **Project format** (`src/project.yaml`, `.rocket/` ledger) — every

@@ -1,6 +1,6 @@
 # AGENTS.md — albert-chip-demo (MobileLLM-125M, 100% digital RTL, sky130A)
 
-Vibe-coded AI chip: MobileLLM-125M mapped 1-to-1 to Verilog, one tile at a
+AI chip: MobileLLM-125M mapped 1-to-1 to Verilog, one tile at a
 time through LibreLane Classic (`sky130_fd_sc_hd`), stitched in `tiles/`.
 `mobilellm_top` is simulation-only — silicon comes from stitched block GDS,
 never a flat run (OOM kills on 31GB). `./build.sh` is the one driver.
